@@ -19,7 +19,7 @@ PIPELINE_VERSION = "v2.4_fast_ckpt_director"
 BAD_MODEL_TOKENS = (
     "tts", "live", "embed", "imagen", "image", "audio",
     "veo", "aqa", "learn", "nano-banana", "omni", "customtools",
-    "transcribe", "computer-use", "decision", "robotics", "streaming",
+    "transcribe", "computer-use", "decision", "robotics", "streaming", "lite",
 )
 
 
@@ -177,9 +177,9 @@ def run_director(
 
     # 45s strict HTTP timeout (milliseconds) + disable silent SDK retry hang!
     try:
-        http_opts = types.HttpOptions(timeout=45_000, retry_options=types.HttpRetryOptions(attempts=1))
+        http_opts = types.HttpOptions(timeout=150_000, retry_options=types.HttpRetryOptions(attempts=1))
     except Exception:
-        http_opts = types.HttpOptions(timeout=45_000)
+        http_opts = types.HttpOptions(timeout=150_000)
 
     client = genai.Client(api_key=get_gemini_api_key(), http_options=http_opts)
     avail = [
@@ -190,7 +190,7 @@ def run_director(
     ]
     models = sorted(avail, key=_rank_model)
     dead_models: set[str] = set()
-    print(f"🧠 Director Models (45s timeout): {models[:10]}", flush=True)
+    print(f"🧠 Director Models (150s timeout): {models[:10]}", flush=True)
 
     def call_gemini(prompt_text: str, schema_class, temp: float = 0.2) -> tuple[str, str]:
         last_err = None
