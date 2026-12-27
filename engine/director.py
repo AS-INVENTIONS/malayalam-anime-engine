@@ -364,6 +364,7 @@ STORY:
         print("\n⏩ Pass 2 loaded from checkpoint!", flush=True)
         current_json = p2_ckpt.read_text(encoding="utf-8")
     else:
+        print("⏸️ Cooling down 10s (rate-limit safety)...", flush=True); time.sleep(10)
         print(f"\n🧠 Pass 2: Draft Screenplay (target {target_shots} shots)...", flush=True)
         current_json, _ = call_gemini(
             f"""You are a Senior Anime Film Director writing a production screenplay for Animagine XL 4.0.
@@ -406,6 +407,7 @@ STORY:
             current_json = fix_ckpt.read_text(encoding="utf-8")
             continue
 
+        print("⏸️ Cooling down 10s (rate-limit safety)...", flush=True); time.sleep(10)
         print(f"\n🔍 Critic Loop {round_idx}/{critic_loops}...", flush=True)
         critique_json, _ = call_gemini(
             f"""You are a Strict Anime QA Director & Animagine XL 4.0 Specialist.
@@ -441,6 +443,7 @@ Set ready_to_render=true ONLY when zero high/medium issues remain.""",
             print("✅ Critic approved!", flush=True)
             break
 
+        print("⏸️ Cooling down 10s (rate-limit safety)...", flush=True); time.sleep(10)
         print(f"🔧 Fixer Round {round_idx}...", flush=True)
         current_json, mf = call_gemini(
             f"""Fix ALL flagged issues in the QA Critique Report cleanly while keeping unflagged shots intact.
