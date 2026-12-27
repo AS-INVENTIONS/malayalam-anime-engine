@@ -4,3 +4,4 @@ numpy
 soundfile
 pillow
 opencv-python-headless
+git+https://github.com/xhinker/sd_embed.git@main

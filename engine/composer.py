@@ -130,7 +130,8 @@ def run_composer(shots: list[dict], out_dir: str | Path, shot_filter: Optional[s
         aud_p = aud_dir / f"shot_{sid:02d}.wav"
         clip_p = clip_dir / f"clip_{sid:02d}.mp4"
         if not img_p.exists() or not aud_p.exists():
-            print(f"⚠️ Skipping S{sid:02d} (missing image or audio)")
+            if not shot_filter or sid in shot_filter:
+                print(f"⚠️ Skipping S{sid:02d} (missing image or audio)")
             continue
 
         should_build = force or (not clip_p.exists()) or (shot_filter and sid in shot_filter)

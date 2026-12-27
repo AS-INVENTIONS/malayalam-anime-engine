@@ -1,4 +1,4 @@
-"""Module 1: Universal 4-Pass Actor-Critic AI Director (v2.6: 150s Timeout, No-Lite, Story-Driven Framing)."""
+"""Module 1: Universal 4-Pass Actor-Critic AI Director (v2.7: Malayalam Q&A, Spatial Blocking, Short TTS Beats)."""
 
 import hashlib
 import json
@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-PIPELINE_VERSION = "v2.6_nolit_150s"
+PIPELINE_VERSION = "v2.7_qa_spatial_director"
 
 BAD_MODEL_TOKENS = (
     "tts", "live", "embed", "imagen", "image", "audio",
@@ -75,6 +75,17 @@ class StoryBible(BaseModel):
     lighting_continuity: str
 
 
+class ClarificationQuestion(BaseModel):
+    id: int
+    topic: str
+    question_ml: str
+    default_answer_ml: str
+
+
+class ClarificationList(BaseModel):
+    questions: list[ClarificationQuestion]
+
+
 class Shot(BaseModel):
     id: int
     type: Literal["narration", "dialogue"]
@@ -87,6 +98,21 @@ class Shot(BaseModel):
         "through_opening_from_inside",
         "through_opening_from_outside",
         "neutral",
+    ]
+    camera_pov: Literal[
+        "wide_establishing",
+        "character_pov_looking_in",
+        "reverse_angle_character_facing_cam",
+        "over_shoulder",
+        "profile_view",
+        "detail_macro",
+    ]
+    subject_facing: Literal[
+        "facing_camera",
+        "facing_away_from_camera",
+        "facing_left",
+        "facing_right",
+        "none",
     ]
     visible_characters: list[str]
     outfit_override: str
@@ -118,7 +144,6 @@ class CritiqueReport(BaseModel):
 
 
 def assign_voice_profiles(shots: list[dict], bible: dict, voice_overrides: Optional[dict] = None) -> list[dict]:
-    """Generic role/gender/age-based voice casting (zero story character hardcoding!)."""
     overrides = {k.lower(): v for k, v in (voice_overrides or {}).items()}
     char_meta = {c["name_lower"].strip("{} ").lower(): c for c in bible.get("characters", [])}
 
@@ -153,6 +178,7 @@ def run_director(
     critic_loops: int = 2,
     force: bool = False,
     voice_overrides: Optional[dict] = None,
+    ask_user: bool = False,
 ) -> tuple[dict, list[dict]]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -224,22 +250,22 @@ def run_director(
                 time.sleep(3)
         raise RuntimeError(f"All strong Gemini models failed: {last_err}")
 
-    # PASS 1
+    # PASS 1: Story Bible
     p1_ckpt = ckpt_dir / "pass1_bible.json"
     if p1_ckpt.exists():
-        print("\n⏩ Pass 1/4 loaded from checkpoint!", flush=True)
+        print("\n⏩ Pass 1 loaded from checkpoint!", flush=True)
         bible_json = p1_ckpt.read_text(encoding="utf-8")
     else:
-        print("\n🧠 Pass 1/4: Dynamic Story Bible...", flush=True)
+        print("\n🧠 Pass 1: Dynamic Story Bible...", flush=True)
         bible_json, _ = call_gemini(
             f"""Analyze this Malayalam story and produce a strict, reusable Visual Story Bible for 2D anime (Animagine XL 4.0).
 
 RULES:
-- cultural_setting: Identify the realistic setting/culture (e.g. South Indian / Kerala village vs modern workshop/lab) so outfits and architecture match authentically (avoid Japanese kimonos unless the story is Japanese!).
-- characters: Every character with uppercase token (e.g. "{{HERO}}"), plain lowercase name_lower WITHOUT curly braces (e.g. "hero", NOT "{{hero}}"), gender, age_group.
-  - CRITICAL: Put ONLY immutable traits (face, hair, eyes, build) in identity_tags (NO clothes! <= 10 words).
-  - Put culturally accurate, modest default clothes in default_outfit (<= 6 words).
-- locations: Separate camera viewpoints across physical barriers (indoors vs outdoors). Mark setting_type (indoors or outdoors) accurately — NEVER label an outdoor area as an indoor "corridor" or "hallway"! Keep visual_anchor concise & architectural. Document the 180-degree camera rule in camera_side_rule.
+- cultural_setting: Identify the realistic setting/culture (e.g. South Indian / Kerala household or village) so outfits and architecture match authentically.
+- characters: Every character with uppercase token (e.g. "{{HERO}}"), plain lowercase name_lower WITHOUT braces, gender, age_group.
+  - identity_tags: ONLY immutable traits (face, hair, eyes, build <= 8 words, NO clothes!).
+  - default_outfit: Culturally accurate, modest clothes (<= 6 words).
+- locations: Separate indoors vs outdoors viewpoints clearly. Keep visual_anchor concise & architectural. Document 180-degree blocking in camera_side_rule.
 - key_props: Natural English descriptions (ZERO snake_case!).
 - prop_state_timeline: Exact BEFORE -> AFTER states of changing objects/outfits.
 - lighting_continuity: Lighting progression across the story.
@@ -250,38 +276,80 @@ STORY:
         )
         p1_ckpt.write_text(bible_json, encoding="utf-8")
     bible_obj = json.loads(bible_json)
-    print(f"✅ Pass 1 ready | Setting: {bible_obj.get('cultural_setting')} | Locations: {[l['location_id'] for l in bible_obj['locations']]}", flush=True)
+    print(f"✅ Pass 1 ready | Locations: {[l['location_id'] for l in bible_obj['locations']]}", flush=True)
 
-    # PASS 2
-    p2_ckpt = ckpt_dir / "pass2_draft.json"
-    if p2_ckpt.exists():
-        print("\n⏩ Pass 2/4 loaded from checkpoint!", flush=True)
-        current_json = p2_ckpt.read_text(encoding="utf-8")
-    else:
-        print(f"\n🧠 Pass 2/4: Draft Screenplay (target {target_shots} shots)...", flush=True)
-        current_json, _ = call_gemini(
-            f"""You are a Senior Anime Film Director writing a production screenplay for Animagine XL 4.0.
-Convert the ENTIRE Malayalam story into {target_shots} crisp, cinematic single-beat shots.
+    # PASS 1.5: Interactive Malayalam Q&A Clarification Module
+    ans_ckpt = ckpt_dir / "pass1_5_decisions.json"
+    decisions_text = ""
+    if ans_ckpt.exists():
+        print("\n⏩ Director Clarification Answers loaded from checkpoint!", flush=True)
+        decisions_text = ans_ckpt.read_text(encoding="utf-8")
+    elif ask_user:
+        print("\n🤔 Pass 1.5: Checking story ambiguities to ask Director (Malayalam)...", flush=True)
+        q_json, _ = call_gemini(
+            f"""You are an AI Film Director preparing to block and visualize this Malayalam story.
+Identify ONLY 3 to 5 genuinely ambiguous visual/spatial/prop/outfit details where guessing wrong could ruin continuity (for example: whether a character stands outside looking INTO a doorway from behind vs inside, exact look of a special object BEFORE vs AFTER activation, how worn gear combines with modest everyday clothes, lighting state when doors shut).
+Write each question clearly in simple conversational Malayalam (`question_ml`), plus a smart `default_answer_ml`.
 
 STORY BIBLE:
 {bible_json}
 
+STORY:
+{story_text}""",
+            ClarificationList, temp=0.2,
+        )
+        q_list = json.loads(q_json).get("questions", [])
+        qa_pairs = []
+        if q_list:
+            print("\n" + "=" * 72, flush=True)
+            print("🎬 DIRECTOR Q&A (ഉത്തരം മലയാളത്തിലോ Manglish-ലോ നൽകാം; Enter അടിച്ചാൽ Default എടുക്കും):", flush=True)
+            print("=" * 72, flush=True)
+            for q in q_list:
+                print(f"\n❓ Q{q['id']} [{q['topic']}]: {q['question_ml']}", flush=True)
+                print(f"   💡 Default: {q['default_answer_ml']}", flush=True)
+                ans = input("👉 നിങ്ങളുടെ ഉത്തരം: ").strip()
+                final_ans = ans if ans else q["default_answer_ml"]
+                qa_pairs.append({"topic": q["topic"], "question": q["question_ml"], "decision": final_ans})
+            decisions_text = json.dumps(qa_pairs, ensure_ascii=False, indent=2)
+            ans_ckpt.write_text(decisions_text, encoding="utf-8")
+            bible_obj["director_decisions"] = qa_pairs
+            p1_ckpt.write_text(json.dumps(bible_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            print("\n✅ നിങ്ങളുടെ തീരുമാനങ്ങൾ Story Bible-ൽ Lock ചെയ്തു!\n", flush=True)
+
+    decisions_block = f"\nHUMAN DIRECTOR DECISIONS (MUST OBEY STRICTLY):\n{decisions_text}\n" if decisions_text else ""
+
+    # PASS 2: Draft Screenplay
+    p2_ckpt = ckpt_dir / "pass2_draft.json"
+    if p2_ckpt.exists():
+        print("\n⏩ Pass 2 loaded from checkpoint!", flush=True)
+        current_json = p2_ckpt.read_text(encoding="utf-8")
+    else:
+        print(f"\n🧠 Pass 2: Draft Screenplay (target {target_shots} shots)...", flush=True)
+        current_json, _ = call_gemini(
+            f"""You are a Senior Anime Film Director writing a production screenplay for Animagine XL 4.0.
+Convert the ENTIRE Malayalam story into {target_shots} crisp, cinematic shots.
+
+STORY BIBLE:
+{bible_json}
+{decisions_block}
+
 UNIVERSAL RULES:
-1. ZERO OMISSIONS: Cover every dialogue and narration beat accurately from start to finish.
-2. SPEAKER FORMAT: speaker MUST be plain lowercase "narrator" or character name_lower WITHOUT curly braces (e.g. "alan", NOT "{{alan}}"). INNER MONOLOGUE ("മനസ്സിൽ പറഞ്ഞുകൊണ്ട്" / silent thoughts) -> speaker="narrator", type="narration".
-3. SFX CONTINUITY & SYNC: Match sfx to exact actions, AND keep ongoing ambient SFX (rain, wind) active across continuous scenes without abrupt mid-scene silent drops.
-4. STORY-DRIVEN FRAMING (Shot Scale Follows Beat): Choose framing strictly from what the beat needs — wide shots for arrivals/weather/atmosphere, medium/cowboy shots whenever physical posture, gestures, or key props (cups, drawers, tools, handed items) are part of the beat, and reserve close-ups ONLY for intense facial emotion or small object details (never default to tight headshots on prop/action beats!).
-5. CAMERA-SIDE / 180-DEGREE RULE: Follow camera_side_rule strictly. When viewing a character on the opposite side of a window/door/opening, set camera_side="through_opening_from_inside" (or outside) and explicitly frame through the opening in visual_prompt!
-6. OUTFIT CHANGES: Set outfit_override ONLY when clothes actually change (clothing tags ONLY — NEVER put 1girl/1boy/{{TOKEN}} inside outfit_override! Modest full-coverage outfits only!). Leave outfit_override empty "" when wearing default_outfit.
-7. PROP STATE DISCIPLINE: Follow prop_state_timeline strictly — never show an object glowing or worn BEFORE the exact story line where that happens!
-8. STRICT ANIMAGINE XL 4.0 visual_prompt RULES:
-   - Compact Danbooru tags, STRICTLY UNDER 24 WORDS (so after merging identity + outfit + style, total stays <= 75 CLIP tokens!).
-   - Match mood/genre (use "gentle warm smile, calm, slice of life" on peaceful scenes).
-   - NO snake_case identifiers, NO pan left/zoom in words, NO negations (no, not, without, unlit), NO abstract unfilmable thoughts.
-   - Start with subject count (1boy, 1girl, 1man, 1woman, still life) + exact token ({{CHAR}}) when visible.
-   - negative_extra: simple concrete unwanted nouns (<14 words).
-9. visible_characters must match exact tokens in visual_prompt.
-10. tts_text & subtitle_text: natural clean Malayalam (no [narration] or [pause] tags).
+1. ZERO OMISSIONS & SHORT AUDIO BEATS: Cover every sentence from start to finish, keeping MAX 1 to 2 SHORT Malayalam sentences per shot in tts_text/subtitle_text! NEVER jam 3-4 sentences into one shot (long paragraphs make TTS sound choppy/robotic and freeze visuals too long!).
+2. SPEAKER FORMAT: Plain lowercase "narrator" or character name_lower WITHOUT braces. Inner silent thoughts ("മനസ്സിൽ പറഞ്ഞുകൊണ്ട്") -> speaker="narrator", type="narration".
+3. SPATIAL BLOCKING & CAMERA POV (CRITICAL!):
+   - Always set camera_pov and subject_facing faithfully to physical blocking!
+   - When a character gazes into a newly opened doorway or room -> subject_facing="facing_away_from_camera" (from behind looking inward!), followed on the next beat by character_pov_looking_in!
+   - When a door slams shut behind a character -> reverse_angle_character_facing_cam, subject_facing="facing_camera", heavy closed door directly behind them!
+   - Put camera_pov and facing direction FIRST in visual_prompt (e.g., "from behind, looking into open doorway" or "closed metal door behind, startled face looking forward").
+4. STORY-DRIVEN FRAMING: Wide shots for arrivals/environments, medium shots whenever gestures or hand/table props matter, close-ups ONLY for emotional peaks or small object details.
+5. OUTFIT CHANGES: Set outfit_override ONLY when clothes change — and replace conflicting clothes cleanly (e.g., modest full-coverage glowing suit alone, NOT "suit over churidar" which cancels the suit!).
+6. PROP STATE & POLYSEMY SAFETY: Strictly follow prop_state_timeline! NEVER write genre buzzwords like "stealth suit" when an object is still an unlit folded dark cloth bundle (SDXL turns "stealth suit" into someone WEARING a bodysuit!).
+7. ANIMAGINE XL 4.0 visual_prompt RULES:
+   - Order: [subject count, camera angle/facing, primary action & prop, {{CHAR}}, background/lighting]. Keep action/prop near the START!
+   - Compact Danbooru tags, <= 26 words, ZERO snake_case, ZERO pan/zoom motion words, ZERO negations (no, not, without, unlit).
+   - negative_extra: concrete unwanted nouns (<14 words).
+8. visible_characters must match exact tokens in visual_prompt.
+9. SFX CONTINUITY: Keep ongoing ambient SFX (rain, wind) continuous across scene beats; align door_slam, bulbs_on, screwdriver cleanly.
 
 STORY:
 {story_text}""",
@@ -290,7 +358,7 @@ STORY:
         p2_ckpt.write_text(current_json, encoding="utf-8")
     print(f"✅ Pass 2 ready ({len(json.loads(current_json)['shots'])} shots)!", flush=True)
 
-    # PASS 3 & 4
+    # PASS 3 & 4: Critic & Fixer
     for round_idx in range(1, critic_loops + 1):
         fix_ckpt = ckpt_dir / f"pass4_fixed_r{round_idx}.json"
         if fix_ckpt.exists():
@@ -301,11 +369,11 @@ STORY:
         print(f"\n🔍 Critic Loop {round_idx}/{critic_loops}...", flush=True)
         critique_json, _ = call_gemini(
             f"""You are a Strict Anime QA Director & Animagine XL 4.0 Specialist.
-Mentally render EVERY shot as an actual anime frame and catch real visual, framing, mood, and audio defects.
+Audit EVERY shot against Story Bible, Human Director Decisions, Spatial Blocking, and Audio Pacing.
 
 STORY BIBLE:
 {bible_json}
-
+{decisions_block}
 STORY:
 {story_text}
 
@@ -313,16 +381,12 @@ SCREENPLAY:
 {current_json}
 
 CHECK RUTHLESSLY:
-1. Wrong shot scale for the beat (e.g. a tight face close-up that crops out important actions, hand props, or setting described in the story line).
-2. Mood/genre clash (e.g. fierce action lines/angry face during a gentle calm scene, or wrong cultural clothing).
-3. Indoors vs outdoors mismatch (e.g. calling an outside scene a "corridor" or "hallway").
-4. Camera-side / 180-degree rule breaks across openings/barriers.
-5. visual_prompt > 24 words (causes silent CLIP 77-token truncation!).
-6. Any snake_case word, pan/zoom verb, unfilmable abstract thought, or negation (no, not, without, unlit, glassless).
-7. Premature prop state change, wrong character wearing an item, or malformed outfit_override containing 1girl/1boy/{{CHAR}}.
-8. Any suggestive/revealing clothing wording — enforce modest full-coverage outfits.
-9. Ambiguous SDXL polysemy traps (plane for window opening, pointing spawning swords/rods, living character token inside a printed photo frame).
-10. visible_characters mismatch, inner-monologue wrongly voiced by character, speaker having curly braces, or ambient SFX dropping out mid-scene.
+1. SPATIAL FACING & POV ERRORS: Does subject_facing / visual_prompt make the character face the WRONG direction (e.g. facing camera with open door behind instead of from behind looking INTO open doorway; or missing closed door behind when door slams)?
+2. LONG CHOPPY TTS BEATS: Any shot with >2 sentences or >22 words in tts_text (causes robotic TTS & desync — split it!).
+3. CONFLICTING OUTFITS / BUZZWORD TRAPS: Calling an unlit folded cloth "stealth suit" (forces worn suit on character!), or mixing "suit over churidar" in outfit_override.
+4. Wrong shot scale cropping out key props/drawers/photos/tools, or indoors/outdoors mismatch.
+5. Any snake_case word, pan/zoom verb, unfilmable abstract thought, or negation (no, not, without, unlit).
+6. Premature lighting/glow before bulbs/gear activate, suggestive/revealing outfits, curly-braced speakers, or inner monologue voiced by character.
 
 Set ready_to_render=true ONLY when zero high/medium issues remain.""",
             CritiqueReport, temp=0.1,
@@ -340,11 +404,11 @@ Set ready_to_render=true ONLY when zero high/medium issues remain.""",
         print(f"🔧 Fixer Round {round_idx}...", flush=True)
         current_json, mf = call_gemini(
             f"""Fix ALL flagged issues in the QA Critique Report cleanly while keeping unflagged shots intact.
-Preserve exact Malayalam story coverage, sequential IDs 1..N, plain lowercase speaker without braces, <24 words visual_prompt, <14 words negative_extra, zero snake_case, zero negations, zero pan/zoom words, and story-appropriate shot scale!
+Preserve exact Malayalam story coverage, sequential IDs 1..N, max 1-2 short sentences per tts_text, exact subject_facing & camera_pov, plain lowercase speaker without braces, action/prop near start of visual_prompt, zero snake_case, zero negations, zero pan/zoom words!
 
 STORY BIBLE:
 {bible_json}
-
+{decisions_block}
 CRITIQUE:
 {critique_json}
 

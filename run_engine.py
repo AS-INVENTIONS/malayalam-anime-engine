@@ -23,6 +23,7 @@ def main():
     ap.add_argument("--steps", type=int, default=28, help="Animagine inference steps")
     ap.add_argument("--cfg", type=float, default=6.5, help="Animagine CFG guidance scale")
     ap.add_argument("--force", action="store_true", help="Ignore checkpoints & rebuild selected stages")
+    ap.add_argument("--ask-user", action="store_true", help="Ask interactive Malayalam clarification Q&A before generating shots")
     args = ap.parse_args()
 
     out_dir = Path(args.out_root) / args.episode
@@ -44,6 +45,7 @@ def main():
             critic_loops=args.critic_loops,
             force=args.force,
             voice_overrides=ep_cfg.get("voice_overrides"),
+            ask_user=args.ask_user,
         )
     else:
         bible = json.loads((out_dir / "story_bible.json").read_text(encoding="utf-8"))

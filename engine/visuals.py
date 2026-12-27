@@ -1,4 +1,4 @@
-"""Module 3: Dual-GPU Animagine XL 4.0 with Identity/Outfit Split, <=75 CLIP Tokens & Halal Guardrail."""
+"""Module 3: Dual-GPU Animagine XL 4.0 with sd_embed (Zero 77-Token Truncation!) + Halal Guardrail."""
 
 import json
 import math
@@ -20,7 +20,18 @@ BASE_NEG = (
 )
 
 
-def _dedup_tags(tag_str: str) -> list[str]:
+def _ensure_sd_embed():
+    try:
+        import sd_embed  # noqa: F401
+    except ImportError:
+        print("⏳ Installing sd_embed (official SDXL unlimited-token support)...", flush=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/xhinker/sd_embed.git@main"],
+            check=True,
+        )
+
+
+def _dedup_tags(tag_str: str) -> str:
     seen, out = set(), []
     for t in (x.strip() for x in tag_str.split(",")):
         if not t:
@@ -29,7 +40,7 @@ def _dedup_tags(tag_str: str) -> list[str]:
         if k not in seen:
             seen.add(k)
             out.append(t)
-    return out
+    return ", ".join(out)
 
 
 def build_jobs(bible: dict, shots: list[dict], img_dir: Path, shot_filter: Optional[set[int]] = None, force: bool = False) -> list[dict]:
@@ -50,6 +61,7 @@ def build_jobs(bible: dict, shots: list[dict], img_dir: Path, shot_filter: Optio
         outfit_ov = str(s.get("outfit_override", "")).strip()
         vis_tokens = s.get("visible_characters", [])
 
+        # Keep action/facing tags upfront; expand identity + outfit cleanly
         p = raw_p
         clone_neg = []
         for tok, c in chars.items():
@@ -63,6 +75,11 @@ def build_jobs(bible: dict, shots: list[dict], img_dir: Path, shot_filter: Optio
                 p = p.replace(tok, ", ".join(x for x in repl_parts if x))
 
         p = re.sub(r"\{[A-Z0-9_]+\}", "", p)
+
+        # Reinforce spatial facing if model omitted explicit tag
+        facing = s.get("subject_facing", "none")
+        if facing == "facing_away_from_camera" and "from behind" not in p.lower():
+            p = f"from behind, {p}"
 
         if len(vis_tokens) == 1 and not is_photo:
             c0 = chars.get(vis_tokens[0], {})
@@ -86,16 +103,16 @@ def build_jobs(bible: dict, shots: list[dict], img_dir: Path, shot_filter: Optio
         elif cs == "through_opening_from_outside" and "through" not in p.lower():
             p = f"{p}, viewed from outside through opening"
 
-        pos_list = _dedup_tags(f"{p}, {setting_tag}, {STYLE_END}")
+        pos_str = _dedup_tags(f"{p}, {setting_tag}, {STYLE_END}")
         neg_base = BASE_NEG.replace(", text", "") if re.search(r"\b(labeled|letters|stenciled|sign)\b", raw_p, re.I) else BASE_NEG
-        neg_list = _dedup_tags(f"{neg_base}, {', '.join(clone_neg)}, {', '.join(neg_setting)}, {s.get('negative_extra', '')}")
+        neg_str = _dedup_tags(f"{neg_base}, {', '.join(clone_neg)}, {', '.join(neg_setting)}, {s.get('negative_extra', '')}")
 
         seed = int(s.get("location_seed", 10101)) + sid * 13
         jobs.append({
             "id": sid,
             "out": str(out_p),
-            "pos_tags": pos_list,
-            "neg_tags": neg_list,
+            "pos": pos_str,
+            "neg": neg_str,
             "seed": seed,
         })
     return jobs
@@ -115,7 +132,7 @@ def make_storyboard(shots: list[dict], img_dir: Path, out_path: Path, cols: int 
         draw.rectangle([x, y, x + tw, y + 20], fill=(0, 0, 0))
         draw.text((x + 5, y + 4), label, fill=(255, 228, 100))
     sheet.save(out_path)
-    print(f"🖼️ QA Storyboard saved: {out_path}")
+    print(f"🖼️ QA Storyboard saved: {out_path}", flush=True)
 
 
 def run_visuals(
@@ -135,6 +152,7 @@ def run_visuals(
 
     jobs = build_jobs(bible, shots, img_dir, shot_filter=shot_filter, force=force)
     if jobs:
+        _ensure_sd_embed()
         jobs_file = out_dir / "_visual_jobs.json"
         jobs_file.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -142,6 +160,7 @@ def run_visuals(
         worker.write_text(r'''
 import json, sys, time, torch
 from diffusers import StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler
+from sd_embed.embedding_funcs import get_weighted_text_embeddings_sdxl
 
 gpu_id   = int(sys.argv[1])
 job_file = sys.argv[2]
@@ -163,21 +182,17 @@ pipe = StableDiffusionXLPipeline.from_pretrained(
 pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
 pipe.vae.enable_tiling()
 
-def fit_tags(tags, keep_tail=4, max_tokens=74):
-    tok = pipe.tokenizer
-    cur = list(tags)
-    while len(tok.encode(", ".join(cur))) > max_tokens and len(cur) > keep_tail + 2:
-        del cur[-keep_tail - 1]
-    return ", ".join(cur)
-
 for i, j in enumerate(my_jobs, 1):
     t0 = time.time()
-    pos = fit_tags(j["pos_tags"], keep_tail=4, max_tokens=74)
-    neg = fit_tags(j["neg_tags"], keep_tail=0, max_tokens=74)
     gen = torch.Generator(device=f"cuda:{gpu_id}").manual_seed(int(j["seed"]))
+    pos_emb, neg_emb, pooled_emb, neg_pooled_emb = get_weighted_text_embeddings_sdxl(
+        pipe=pipe, prompt=j["pos"], neg_prompt=j["neg"]
+    )
     img = pipe(
-        prompt=pos,
-        negative_prompt=neg,
+        prompt_embeds=pos_emb,
+        negative_prompt_embeds=neg_emb,
+        pooled_prompt_embeds=pooled_emb,
+        negative_pooled_prompt_embeds=neg_pooled_emb,
         width=1344,
         height=768,
         guidance_scale=cfg,
@@ -185,13 +200,13 @@ for i, j in enumerate(my_jobs, 1):
         generator=gen,
     ).images[0]
     img.save(j["out"])
-    pt = len(pipe.tokenizer.encode(pos))
-    nt = len(pipe.tokenizer.encode(neg))
-    print(f"[GPU {gpu_id}] ({i}/{len(my_jobs)}) S{j['id']:02d} ({time.time()-t0:.1f}s) | tokens POS={pt} NEG={nt}")
+    pt = len(pipe.tokenizer.encode(j["pos"]))
+    nt = len(pipe.tokenizer.encode(j["neg"]))
+    print(f"[GPU {gpu_id}] ({i}/{len(my_jobs)}) S{j['id']:02d} ({time.time()-t0:.1f}s) | ZERO-TRUNC tokens POS={pt} NEG={nt}", flush=True)
 ''', encoding="utf-8")
 
         n_gpus = max(1, min(2, torch.cuda.device_count()))
-        print(f"🎨 Rendering {len(jobs)} shot(s) across {n_gpus} GPU(s) (Animagine XL 4.0, 1344x768, CFG {cfg})...")
+        print(f"🎨 Rendering {len(jobs)} shot(s) across {n_gpus} GPU(s) (Animagine XL 4.0 + sd_embed, CFG {cfg})...", flush=True)
         t0 = time.time()
         procs = [
             subprocess.Popen([sys.executable, str(worker), str(g), str(jobs_file), str(g), str(n_gpus), str(steps), str(cfg)])
@@ -200,8 +215,8 @@ for i, j in enumerate(my_jobs, 1):
         codes = [p.wait() for p in procs]
         if not all(c == 0 for c in codes):
             raise RuntimeError(f"Animagine worker failed with codes: {codes}")
-        print(f"✅ Visual rendering finished in {time.time()-t0:.1f}s")
+        print(f"✅ Visual rendering finished in {time.time()-t0:.1f}s", flush=True)
     else:
-        print("✅ All scene images already cached!")
+        print("✅ All scene images already cached!", flush=True)
 
     make_storyboard(shots, img_dir, out_dir / "storyboard_preview.png")
