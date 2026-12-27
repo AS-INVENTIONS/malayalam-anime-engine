@@ -1,0 +1,9 @@
+{
+  "episode_id": "ep01_alan",
+  "tts_aliases": {
+    "XINOയെ": "സിനോയെ",
+    "XINOയുടെ": "സിനോയുടെ",
+    "XINO": "സിനോ"
+  },
+  "voice_overrides": {}
+}

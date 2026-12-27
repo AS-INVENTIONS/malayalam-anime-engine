@@ -1,0 +1,6 @@
+google-genai
+pydantic
+numpy
+soundfile
+pillow
+opencv-python-headless

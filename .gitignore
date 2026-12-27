@@ -1,0 +1,12 @@
+token.txt
+.env
+__pycache__/
+*.pyc
+outputs/
+*.wav
+*.mp3
+*.png
+*.mp4
+*.zip
+tmp/
+.ipynb_checkpoints/
