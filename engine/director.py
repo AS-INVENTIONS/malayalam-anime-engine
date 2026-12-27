@@ -1,9 +1,10 @@
-"""Module 1: Universal 4-Pass Actor-Critic AI Director (Zero Story Hardcoding)."""
+"""Module 1: Universal 4-Pass Actor-Critic AI Director (Fast Timeout + Per-Pass Checkpoints)."""
 
 import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from collections import Counter
 from pathlib import Path
@@ -13,11 +14,12 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-PIPELINE_VERSION = "v2.3_universal_director"
+PIPELINE_VERSION = "v2.4_fast_ckpt_director"
 
 BAD_MODEL_TOKENS = (
     "tts", "live", "embed", "imagen", "image", "audio",
     "veo", "aqa", "learn", "nano-banana", "omni", "customtools",
+    "transcribe", "computer-use", "decision", "robotics", "streaming",
 )
 
 
@@ -118,10 +120,7 @@ class CritiqueReport(BaseModel):
 def assign_voice_profiles(shots: list[dict], bible: dict, voice_overrides: Optional[dict] = None) -> list[dict]:
     """Generic role/gender/age-based voice casting (zero story character hardcoding!)."""
     overrides = {k.lower(): v for k, v in (voice_overrides or {}).items()}
-    char_meta = {
-        c["name_lower"].strip().lower(): c
-        for c in bible.get("characters", [])
-    }
+    char_meta = {c["name_lower"].strip().lower(): c for c in bible.get("characters", [])}
 
     for s in shots:
         spk = s["speaker"].strip().lower()
@@ -159,16 +158,30 @@ def run_director(
     bible_path = out_dir / "story_bible.json"
     json_path = out_dir / "full_story_ai.json"
     hash_path = out_dir / "_story_hash.txt"
+    ckpt_dir = out_dir / "_checkpoints"
 
     story_hash = hashlib.md5(f"{PIPELINE_VERSION}::{target_shots}::{story_text}".encode("utf-8")).hexdigest()
     if (not force) and json_path.exists() and bible_path.exists() and hash_path.exists():
         if hash_path.read_text(encoding="utf-8").strip() == story_hash:
-            print(f"✅ Director Checkpoint Hit ({PIPELINE_VERSION}): {json_path}")
+            print(f"✅ Director Checkpoint Hit ({PIPELINE_VERSION}): {json_path}", flush=True)
             bible_obj = json.loads(bible_path.read_text(encoding="utf-8"))
             shots = assign_voice_profiles(json.loads(json_path.read_text(encoding="utf-8")), bible_obj, voice_overrides)
             return bible_obj, shots
 
-    client = genai.Client(api_key=get_gemini_api_key())
+    # Manage per-pass checkpoints (clear only if story/version changed or --force)
+    ckpt_hash_p = ckpt_dir / "hash.txt"
+    if force or (not ckpt_hash_p.exists()) or (ckpt_hash_p.read_text(encoding="utf-8").strip() != story_hash):
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_hash_p.write_text(story_hash, encoding="utf-8")
+
+    # 45s strict HTTP timeout (milliseconds) + disable silent SDK retry hang!
+    try:
+        http_opts = types.HttpOptions(timeout=45_000, retry_options=types.HttpRetryOptions(attempts=1))
+    except Exception:
+        http_opts = types.HttpOptions(timeout=45_000)
+
+    client = genai.Client(api_key=get_gemini_api_key(), http_options=http_opts)
     avail = [
         m.name.replace("models/", "")
         for m in client.models.list()
@@ -177,7 +190,7 @@ def run_director(
     ]
     models = sorted(avail, key=_rank_model)
     dead_models: set[str] = set()
-    print(f"🧠 Director Model Priority: {models}")
+    print(f"🧠 Director Models (45s timeout): {models[:10]}", flush=True)
 
     def call_gemini(prompt_text: str, schema_class, temp: float = 0.2) -> tuple[str, str]:
         last_err = None
@@ -185,6 +198,7 @@ def run_director(
             for mod in models:
                 if mod in dead_models:
                     continue
+                t0 = time.time()
                 try:
                     print(f"   👉 Calling {mod}...", flush=True)
                     res = client.models.generate_content(
@@ -197,22 +211,29 @@ def run_director(
                             max_output_tokens=65536,
                         ),
                     )
+                    print(f"      ✓ {mod} replied in {time.time()-t0:.1f}s", flush=True)
                     return res.text, mod
                 except Exception as e:
                     msg = str(e)
-                    print(f"   ⚠️ {mod} failed ({type(e).__name__}: {msg[:110]})", flush=True)
+                    print(f"   ⚠️ {mod} failed after {time.time()-t0:.1f}s ({type(e).__name__}: {msg[:100]})", flush=True)
                     if "404" in msg or "429" in msg or "NOT_FOUND" in msg or "RESOURCE_EXHAUSTED" in msg:
                         dead_models.add(mod)
                     last_err = e
-                    time.sleep(1.5)
+                    time.sleep(0.5)
             if attempt == 0:
-                print("   ⏳ Temporary 503 spike — retrying live models in 5s...", flush=True)
-                time.sleep(5)
+                print("   ⏳ Retrying live models in 3s...", flush=True)
+                time.sleep(3)
         raise RuntimeError(f"All Gemini models failed: {last_err}")
 
-    print("\n🧠 Pass 1/4: Dynamic Story Bible...")
-    bible_json, m1 = call_gemini(
-        f"""Analyze this Malayalam story and produce a strict, reusable Visual Story Bible for 2D anime (Animagine XL 4.0).
+    # PASS 1 (Checkpointed!)
+    p1_ckpt = ckpt_dir / "pass1_bible.json"
+    if p1_ckpt.exists():
+        print("\n⏩ Pass 1/4 loaded from checkpoint!", flush=True)
+        bible_json = p1_ckpt.read_text(encoding="utf-8")
+    else:
+        print("\n🧠 Pass 1/4: Dynamic Story Bible...", flush=True)
+        bible_json, _ = call_gemini(
+            f"""Analyze this Malayalam story and produce a strict, reusable Visual Story Bible for 2D anime (Animagine XL 4.0).
 
 RULES:
 - characters: Every character with uppercase token (e.g. "{{HERO}}"), lowercase name_lower, gender, age_group.
@@ -225,14 +246,21 @@ RULES:
 
 STORY:
 {story_text}""",
-        StoryBible, temp=0.15,
-    )
+            StoryBible, temp=0.15,
+        )
+        p1_ckpt.write_text(bible_json, encoding="utf-8")
     bible_obj = json.loads(bible_json)
-    print(f"✅ Pass 1 done ({m1}) | Locations: {[l['location_id'] for l in bible_obj['locations']]}")
+    print(f"✅ Pass 1 ready | Locations: {[l['location_id'] for l in bible_obj['locations']]}", flush=True)
 
-    print(f"\n🧠 Pass 2/4: Draft Screenplay (target {target_shots} shots)...")
-    current_json, m2 = call_gemini(
-        f"""You are a Senior Anime Film Director writing a production screenplay for Animagine XL 4.0.
+    # PASS 2 (Checkpointed!)
+    p2_ckpt = ckpt_dir / "pass2_draft.json"
+    if p2_ckpt.exists():
+        print("\n⏩ Pass 2/4 loaded from checkpoint!", flush=True)
+        current_json = p2_ckpt.read_text(encoding="utf-8")
+    else:
+        print(f"\n🧠 Pass 2/4: Draft Screenplay (target {target_shots} shots)...", flush=True)
+        current_json, _ = call_gemini(
+            f"""You are a Senior Anime Film Director writing a production screenplay for Animagine XL 4.0.
 Convert the ENTIRE Malayalam story into {target_shots} crisp, cinematic single-beat shots.
 
 STORY BIBLE:
@@ -255,12 +283,20 @@ UNIVERSAL RULES:
 
 STORY:
 {story_text}""",
-        Screenplay, temp=0.2,
-    )
-    print(f"✅ Pass 2 done ({m2}): {len(json.loads(current_json)['shots'])} shots!")
+            Screenplay, temp=0.2,
+        )
+        p2_ckpt.write_text(current_json, encoding="utf-8")
+    print(f"✅ Pass 2 ready ({len(json.loads(current_json)['shots'])} shots)!", flush=True)
 
+    # PASS 3 & 4 (Checkpointed per round!)
     for round_idx in range(1, critic_loops + 1):
-        print(f"\n🔍 Critic Loop {round_idx}/{critic_loops}...")
+        fix_ckpt = ckpt_dir / f"pass4_fixed_r{round_idx}.json"
+        if fix_ckpt.exists():
+            print(f"\n⏩ Critic/Fixer Round {round_idx} loaded from checkpoint!", flush=True)
+            current_json = fix_ckpt.read_text(encoding="utf-8")
+            continue
+
+        print(f"\n🔍 Critic Loop {round_idx}/{critic_loops}...", flush=True)
         critique_json, _ = call_gemini(
             f"""You are a Strict Anime QA Director & Animagine XL 4.0 Specialist.
 Mentally render EVERY shot as an actual anime frame and catch real visual defects.
@@ -290,15 +326,15 @@ Set ready_to_render=true ONLY when zero high/medium issues remain.""",
         )
         crit = json.loads(critique_json)
         hi_med = [i for i in crit["issues"] if i["severity"] in ("high", "medium")]
-        print(f"   Score: {crit['overall_score_out_of_10']}/10 | Ready: {crit['ready_to_render']} | Issues: {len(crit['issues'])} (high/med: {len(hi_med)})")
+        print(f"   Score: {crit['overall_score_out_of_10']}/10 | Ready: {crit['ready_to_render']} | Issues: {len(crit['issues'])} (high/med: {len(hi_med)})", flush=True)
         for iss in crit["issues"][:10]:
-            print(f"   [{iss['severity'].upper():6s}] S{iss['shot_id']:02d} ({iss['defect_type']}): {iss['what_sdxl_would_draw_wrong'][:120]}")
+            print(f"   [{iss['severity'].upper():6s}] S{iss['shot_id']:02d} ({iss['defect_type']}): {iss['what_sdxl_would_draw_wrong'][:120]}", flush=True)
 
         if crit["ready_to_render"] or not hi_med:
-            print("✅ Critic approved!")
+            print("✅ Critic approved!", flush=True)
             break
 
-        print(f"🔧 Fixer Round {round_idx}...")
+        print(f"🔧 Fixer Round {round_idx}...", flush=True)
         current_json, mf = call_gemini(
             f"""Fix ALL flagged issues in the QA Critique Report cleanly while keeping unflagged shots intact.
 Preserve exact Malayalam story coverage, sequential IDs 1..N, <24 words visual_prompt, <14 words negative_extra, zero snake_case, zero negations, zero pan/zoom words!
@@ -313,7 +349,8 @@ SCREENPLAY:
 {current_json}""",
             Screenplay, temp=0.15,
         )
-        print(f"   ✅ Fixer done ({mf})")
+        fix_ckpt.write_text(current_json, encoding="utf-8")
+        print(f"   ✅ Fixer done ({mf})", flush=True)
 
     shots = json.loads(current_json)["shots"]
     for idx, s in enumerate(shots, 1):
@@ -329,8 +366,8 @@ SCREENPLAY:
     json_path.write_text(json.dumps(shots, ensure_ascii=False, indent=2), encoding="utf-8")
     hash_path.write_text(story_hash, encoding="utf-8")
 
-    print(f"\n🎉 Saved {len(shots)} shots -> {json_path}")
-    print("   Speakers :", dict(Counter(s["speaker"] for s in shots)))
-    print("   Locations:", dict(Counter(s["location_id"] for s in shots)))
-    print("   SFX hits :", [f"S{s['id']:02d}:{s['sfx']}" for s in shots if s["sfx"] != "none"])
+    print(f"\n🎉 Saved {len(shots)} shots -> {json_path}", flush=True)
+    print("   Speakers :", dict(Counter(s["speaker"] for s in shots)), flush=True)
+    print("   Locations:", dict(Counter(s["location_id"] for s in shots)), flush=True)
+    print("   SFX hits :", [f"S{s['id']:02d}:{s['sfx']}" for s in shots if s["sfx"] != "none"], flush=True)
     return bible_obj, shots
