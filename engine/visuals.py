@@ -102,13 +102,12 @@ def build_jobs(bible: dict, shots: list[dict], img_dir: Path, shot_filter: Optio
 
 
 def make_storyboard(shots: list[dict], img_dir: Path, out_path: Path, cols: int = 3, tw: int = 390, th: int = 223):
-    rows = max(1, math.ceil(len(shots) / cols))
+    rendered = [s for s in shots if (img_dir / f"shot_{s['id']:02d}.png").exists()]
+    rows = max(1, math.ceil(len(rendered) / cols))
     sheet = Image.new("RGB", (cols * tw, rows * th), (16, 16, 20))
     draw = ImageDraw.Draw(sheet)
-    for idx, s in enumerate(shots):
+    for idx, s in enumerate(rendered):
         p = img_dir / f"shot_{s['id']:02d}.png"
-        if not p.exists():
-            continue
         im = Image.open(p).resize((tw, th), Image.Resampling.LANCZOS)
         x, y = (idx % cols) * tw, (idx // cols) * th
         sheet.paste(im, (x, y))
