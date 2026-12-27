@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-PIPELINE_VERSION = "v2.7_qa_spatial_director"
+PIPELINE_VERSION = "v2.8_stream_think"
 
 BAD_MODEL_TOKENS = (
     "tts", "live", "embed", "imagen", "image", "audio",
@@ -202,9 +202,9 @@ def run_director(
         ckpt_hash_p.write_text(story_hash, encoding="utf-8")
 
     try:
-        http_opts = types.HttpOptions(timeout=150_000, retry_options=types.HttpRetryOptions(attempts=1))
+        http_opts = types.HttpOptions(timeout=300_000, retry_options=types.HttpRetryOptions(attempts=1))
     except Exception:
-        http_opts = types.HttpOptions(timeout=150_000)
+        http_opts = types.HttpOptions(timeout=300_000)
 
     client = genai.Client(api_key=get_gemini_api_key(), http_options=http_opts)
     avail = [
@@ -215,7 +215,7 @@ def run_director(
     ]
     models = sorted(avail, key=_rank_model)
     dead_models: set[str] = set()
-    print(f"🧠 Director Strong Models (150s timeout, No-Lite): {models[:10]}", flush=True)
+    print(f"🧠 Director Strong Models (300s stream-think, No-Lite): {models[:10]}", flush=True)
 
     def call_gemini(prompt_text: str, schema_class, temp: float = 0.2) -> tuple[str, str]:
         last_err = None
@@ -223,28 +223,68 @@ def run_director(
             for mod in models:
                 if mod in dead_models:
                     continue
-                t0 = time.time()
-                try:
-                    print(f"   👉 Calling {mod}...", flush=True)
-                    res = client.models.generate_content(
-                        model=mod,
-                        contents=prompt_text,
-                        config=types.GenerateContentConfig(
+                for use_think in (True, False):
+                    t0 = time.time()
+                    try:
+                        print(f"   👉 Streaming {mod} (think={use_think})...", flush=True)
+                        cfg_kwargs = dict(
                             response_mime_type="application/json",
                             response_schema=schema_class,
                             temperature=temp,
                             max_output_tokens=65536,
-                        ),
-                    )
-                    print(f"      ✓ {mod} replied in {time.time()-t0:.1f}s", flush=True)
-                    return res.text, mod
-                except Exception as e:
-                    msg = str(e)
-                    print(f"   ⚠️ {mod} failed after {time.time()-t0:.1f}s ({type(e).__name__}: {msg[:100]})", flush=True)
-                    if "404" in msg or "429" in msg or "NOT_FOUND" in msg or "RESOURCE_EXHAUSTED" in msg:
-                        dead_models.add(mod)
-                    last_err = e
-                    time.sleep(0.5)
+                        )
+                        if use_think:
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(include_thoughts=True)
+
+                        stream = client.models.generate_content_stream(
+                            model=mod,
+                            contents=prompt_text,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                        thought_chars, ans_parts = 0, []
+                        last_beat = t0
+                        started_ans = False
+
+                        for chunk in stream:
+                            cands = getattr(chunk, "candidates", None) or []
+                            if not cands or not getattr(cands[0], "content", None):
+                                continue
+                            for part in getattr(cands[0].content, "parts", None) or []:
+                                pt = getattr(part, "text", None)
+                                if not pt:
+                                    continue
+                                if getattr(part, "thought", False):
+                                    thought_chars += len(pt)
+                                    if time.time() - last_beat >= 3.0:
+                                        snippet = pt.strip().replace("\n", " ")[:70]
+                                        print(f"      💭 Thinking ({thought_chars} chars, {time.time()-t0:.0f}s): {snippet}...", flush=True)
+                                        last_beat = time.time()
+                                else:
+                                    if not started_ans:
+                                        print(f"      📝 Thought done ({thought_chars} chars in {time.time()-t0:.1f}s) -> streaming JSON...", flush=True)
+                                        started_ans = True
+                                        last_beat = time.time()
+                                    ans_parts.append(pt)
+                                    if time.time() - last_beat >= 4.0:
+                                        cur_len = sum(len(x) for x in ans_parts)
+                                        print(f"      ⏳ JSON streaming ({cur_len} chars, {time.time()-t0:.0f}s)...", flush=True)
+                                        last_beat = time.time()
+
+                        full_txt = "".join(ans_parts).strip()
+                        json.loads(full_txt)  # verify valid complete JSON
+                        print(f"      ✓ {mod} finished in {time.time()-t0:.1f}s (thought={thought_chars}c, json={len(full_txt)}c)", flush=True)
+                        return full_txt, mod
+                    except Exception as e:
+                        msg = str(e)
+                        if use_think and ("thinking" in msg.lower() or "400" in msg or "INVALID_ARGUMENT" in msg):
+                            print(f"      ℹ️ {mod} doesn't support include_thoughts, retrying without...", flush=True)
+                            continue
+                        print(f"   ⚠️ {mod} failed after {time.time()-t0:.1f}s ({type(e).__name__}: {msg[:100]})", flush=True)
+                        if "404" in msg or "429" in msg or "NOT_FOUND" in msg or "RESOURCE_EXHAUSTED" in msg:
+                            dead_models.add(mod)
+                        last_err = e
+                        time.sleep(0.5)
+                        break
             if attempt == 0:
                 print("   ⏳ Retrying live models in 3s...", flush=True)
                 time.sleep(3)
