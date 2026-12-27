@@ -17,7 +17,7 @@ PIPELINE_VERSION = "v2.3_universal_director"
 
 BAD_MODEL_TOKENS = (
     "tts", "live", "embed", "imagen", "image", "audio",
-    "veo", "aqa", "learn", "nano-banana", "omni",
+    "veo", "aqa", "learn", "nano-banana", "omni", "customtools",
 )
 
 
@@ -175,35 +175,39 @@ def run_director(
         if "gemini" in m.name.lower()
         and not any(tok in m.name.lower() for tok in BAD_MODEL_TOKENS)
     ]
-    models = sorted(avail, key=_rank_model)[:8]
+    models = sorted(avail, key=_rank_model)
     dead_models: set[str] = set()
     print(f"🧠 Director Model Priority: {models}")
 
     def call_gemini(prompt_text: str, schema_class, temp: float = 0.2) -> tuple[str, str]:
         last_err = None
-        for mod in models:
-            if mod in dead_models:
-                continue
-            try:
-                print(f"   👉 Calling {mod}...")
-                res = client.models.generate_content(
-                    model=mod,
-                    contents=prompt_text,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=schema_class,
-                        temperature=temp,
-                        max_output_tokens=65536,
-                    ),
-                )
-                return res.text, mod
-            except Exception as e:
-                msg = str(e)
-                print(f"   ⚠️ {mod} failed ({type(e).__name__}: {msg[:110]})")
-                if "404" in msg or "429" in msg or "NOT_FOUND" in msg or "RESOURCE_EXHAUSTED" in msg:
-                    dead_models.add(mod)
-                last_err = e
-                time.sleep(1.5)
+        for attempt in range(2):
+            for mod in models:
+                if mod in dead_models:
+                    continue
+                try:
+                    print(f"   👉 Calling {mod}...", flush=True)
+                    res = client.models.generate_content(
+                        model=mod,
+                        contents=prompt_text,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=schema_class,
+                            temperature=temp,
+                            max_output_tokens=65536,
+                        ),
+                    )
+                    return res.text, mod
+                except Exception as e:
+                    msg = str(e)
+                    print(f"   ⚠️ {mod} failed ({type(e).__name__}: {msg[:110]})", flush=True)
+                    if "404" in msg or "429" in msg or "NOT_FOUND" in msg or "RESOURCE_EXHAUSTED" in msg:
+                        dead_models.add(mod)
+                    last_err = e
+                    time.sleep(1.5)
+            if attempt == 0:
+                print("   ⏳ Temporary 503 spike — retrying live models in 5s...", flush=True)
+                time.sleep(5)
         raise RuntimeError(f"All Gemini models failed: {last_err}")
 
     print("\n🧠 Pass 1/4: Dynamic Story Bible...")
